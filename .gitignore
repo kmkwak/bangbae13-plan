@@ -19,3 +19,6 @@ package-lock.json
 
 # Local deploy state (source hash for change detection)
 .deploy-state
+
+# Private financial snapshots and local review pages (NEVER commit)
+.local-finance/

@@ -1,68 +1,60 @@
 #!/usr/bin/env bash
-#
-# redeploy.sh — simulation-v1.html 재암호화 + GitHub Pages 배포
-#
-# 최초 1회: macOS Keychain 에 비밀번호 저장
-#   security add-generic-password -a "$USER" -s bangbae13-plan -w '<password>'
-#
-# 이후: ./redeploy.sh
-#
-# (macOS 전용. Linux 전환 시 `security` 호출부를 secret-tool/pass 등으로 교체)
-
+# Bundle private sources, encrypt, verify, then publish to GitHub Pages.
+# --build-only prepares and verifies docs/ without committing or pushing.
 set -euo pipefail
-
 cd "$(dirname "$0")"
 
-# ── 1. 사전 점검 ──────────────────────────────────────────
-if [ ! -f simulation-v1.html ]; then
-  echo "✗ simulation-v1.html 이(가) $(pwd) 에 없습니다." >&2
-  exit 1
-fi
-
-if ! PASSWORD=$(security find-generic-password -a "$USER" -s bangbae13-plan -w 2>/dev/null); then
-  echo "✗ Keychain 에 비밀번호가 없습니다. 최초 1회 등록:" >&2
-  echo '   security add-generic-password -a "$USER" -s bangbae13-plan -w '"'"'<password>'"'"'' >&2
-  exit 1
-fi
-
-# ── 2. 원본 해시 비교 (StatiCrypt IV 가 매번 랜덤이라 ciphertext diff 는 의미 없음) ──
-SRC_HASH=$(shasum -a 256 simulation-v1.html | awk '{print $1}')
-LAST_HASH=$(cat .deploy-state 2>/dev/null || echo "")
-if [ "$SRC_HASH" = "$LAST_HASH" ]; then
-  echo "= simulation-v1.html 변경 없음. 배포 생략."
+node build-page.mjs
+SOURCE_HASH=$(shasum -a 256 .local-finance/build/index.html | awk '{print $1}')
+if [ "${1:-}" != "--build-only" ] && [ "$SOURCE_HASH" = "$(cat .deploy-state 2>/dev/null || true)" ]; then
+  echo 'No source changes. Deployment skipped.'
   exit 0
 fi
 
-# ── 3. StatiCrypt 임시 환경 ──────────────────────────────
-echo '{"name":"tmp","version":"0.0.0","private":true}' > package.json
-trap 'rm -rf package.json package-lock.json node_modules encrypted' EXIT
-
-echo "→ staticrypt 설치 (silent)"
-npm install --no-save --silent staticrypt
-
-# ── 4. 암호화 ────────────────────────────────────────────
-echo "→ simulation-v1.html 암호화 → docs/index.html"
-./node_modules/.bin/staticrypt simulation-v1.html \
-    -p "$PASSWORD" --short -o docs/index.html >/dev/null 2>&1 || true
-
-# StatiCrypt 의 -o 가 무시되고 encrypted/ 로 떨어지는 케이스 보정
-if [ -f encrypted/simulation-v1.html ]; then
-  mv -f encrypted/simulation-v1.html docs/index.html
+if [ ! -f docs/previous.html ]; then
+  if ! grep -q 'staticryptEncryptedMsgUniqueVariableName' docs/index.html; then
+    echo 'Expected an encrypted existing page before creating the backup.' >&2
+    exit 1
+  fi
+  cp -p docs/index.html docs/previous.html
 fi
 
-# ── 5. 커밋 + push ───────────────────────────────────────
-echo "→ git commit + push"
-git add docs/index.html
-git commit -m "Update simulation"
+TOOLS=.local-finance/build-tools
+if [ ! -x "$TOOLS/node_modules/.bin/staticrypt" ]; then
+  npm install --prefix "$TOOLS" --no-save --package-lock=false staticrypt@3.5.4
+fi
+if ! STATICRYPT_PASSWORD=$(security find-generic-password -a "$USER" -s bangbae13-plan -w 2>/dev/null); then
+  echo 'The existing deployment password could not be read from Keychain.' >&2
+  exit 1
+fi
+export STATICRYPT_PASSWORD
+trap 'unset STATICRYPT_PASSWORD' EXIT
+
+STAGING=$(mktemp -d .local-finance/deploy.XXXXXX)
+trap 'unset STATICRYPT_PASSWORD; rm -rf "$STAGING"' EXIT
+CLI="$TOOLS/node_modules/.bin/staticrypt"
+"$CLI" .local-finance/build/index.html -d "$STAGING/encrypted" --short \
+  --template-title '방배, 입주까지' --template-button '열기' \
+  --template-placeholder '비밀번호' --template-error '비밀번호를 확인해 주세요.' \
+  --template-remember '이 브라우저에서 기억하기' \
+  --template-color-primary '#2657d9' --template-color-secondary '#f4f5fb'
+
+# Verify functional round-trip with the authorized password before replacing docs/.
+"$CLI" "$STAGING/encrypted/index.html" --decrypt -d "$STAGING/verified"
+cmp .local-finance/build/index.html "$STAGING/verified/index.html"
+"$CLI" docs/previous.html --decrypt -d "$STAGING/previous-verified"
+test -s "$STAGING/previous-verified/previous.html"
+grep -q 'staticryptEncryptedMsgUniqueVariableName' "$STAGING/encrypted/index.html"
+cp "$STAGING/encrypted/index.html" docs/index.html
+echo 'Encrypted page and existing backup verified.'
+
+if [ "${1:-}" = '--build-only' ]; then
+  exit 0
+fi
+git add docs/index.html docs/previous.html .gitignore build-page.mjs redeploy.sh README.md CLAUDE.md
+if ! git diff --cached --quiet; then
+  git commit -m 'Publish funding plan and preserve previous simulation'
+fi
 git push
-
-# ── 6. 배포 성공 시 원본 해시 기록 (다음 실행에서 변경 감지용) ──
-echo "$SRC_HASH" > .deploy-state
-
-cat <<'EOF'
-
-✓ 배포 트리거됨. Pages 빌드 ~1-2 분.
-  https://kmkwak.github.io/bangbae13-plan/
-
-  강제 새로고침: Cmd + Shift + R
-EOF
+printf '%s\n' "$SOURCE_HASH" > .deploy-state
+echo 'Published: https://kmkwak.github.io/bangbae13-plan/'
